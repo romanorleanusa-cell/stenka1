@@ -1,0 +1,11 @@
+models/
+build/
+dist/
+__pycache__/
+.pytest_cache/
+*.spec
+*.wav
+*.mp3
+*.apk
+*.zip
+.venv/
