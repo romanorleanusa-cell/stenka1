@@ -13,7 +13,8 @@ if __name__ == '__main__':
         output=Path(sys.argv[3])
         try:
             language=sys.argv[4] if len(sys.argv)>4 else 'Русский'
-            rows=Engine(base/'models').process(sys.argv[2],language,lambda m:None,threading.Event())
+            mode=sys.argv[5] if len(sys.argv)>5 else 'whole'
+            rows=Engine(base/'models').process(sys.argv[2],language,lambda m:None,threading.Event(),mode=mode)
             export(rows,output)
         except Exception:
             import traceback

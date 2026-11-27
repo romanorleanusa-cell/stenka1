@@ -29,8 +29,9 @@ class Engine:
                 tokens=str(p/'gigaam_v3_e2e_rnnt_tokens.txt'),
                 num_threads=threads, sample_rate=16000, feature_dim=64,
                 model_type='nemo_transducer', decoding_method='greedy_search')
-    def process(self,path,language,progress,cancel,on_chunk=None):
+    def process(self,path,language,progress,cancel,on_chunk=None,mode='whole'):
         import sherpa_onnx
+        if mode not in ('whole','parts'):raise ValueError('Неизвестный режим обработки.')
         progress('Чтение сведений о звуковой дорожке…')
         info=probe(path,cancel)
         self.load(progress)
@@ -47,15 +48,24 @@ class Engine:
         rows=[]
         processed=0
         with MediaReader(path,cancel,chunk_seconds=self.chunk_seconds) as media:
-            for part,(offset,wave) in enumerate(media,1):
+            if mode=='whole':
+                from .continuous import ContinuousDiarizer,batches
+                progress('Целиком: одна сессия с общей памятью голосов…')
+                source=batches(ContinuousDiarizer(self.diar).segments(media,cancel),self.chunk_seconds)
+            else:
+                source=((offset,wave,None) for offset,wave in media)
+            for part,(offset,wave,probs) in enumerate(source,1):
                 if cancel.is_set():raise Cancelled()
                 total=stamp(info.duration*1000) if info.duration else 'неизвестно'
-                prefix=f'Часть {part} · {stamp(offset*1000)} / {total}'
-                chunk=self._process_chunk(wave,recognizer,lambda m:progress(prefix+' · '+m),cancel)
+                label='Целиком' if mode=='whole' else f'Часть {part}'
+                prefix=f'{label} · {stamp(offset*1000)} / {total}'
+                notify=lambda m:progress(prefix+' · '+m)
+                chunk=(self._recognize_chunk(wave,probs,recognizer,notify,cancel) if mode=='whole'
+                       else self._process_chunk(wave,recognizer,notify,cancel))
                 for row in chunk:
                     row['start_ms']+=round(offset*1000)
                     row['end_ms']+=round(offset*1000)
-                    if row['speaker_id']!='unknown' and (offset>0 or (info.duration or 0)>self.chunk_seconds):
+                    if mode=='parts' and row['speaker_id']!='unknown' and (offset>0 or (info.duration or 0)>self.chunk_seconds):
                         row['speaker_id']=f"Часть {part} · {row['speaker_id']}"
                 rows.extend(chunk)
                 processed=offset+len(wave)/16000
@@ -70,6 +80,8 @@ class Engine:
         padded=np.pad(wave,(0,max(0,16000-len(wave))))
         probs=self.diar.diarize(padded,sample_rate=16000)
         if cancel.is_set():raise Cancelled()
+        return self._recognize_chunk(wave,probs,recognizer,progress,cancel)
+    def _recognize_chunk(self,wave,probs,recognizer,progress,cancel):
         windows=speech_windows(probs,len(wave)/16000)
         rows=[]
         for i,(start,end) in enumerate(windows):

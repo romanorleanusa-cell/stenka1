@@ -21,3 +21,6 @@ __pycache__/
 /build-video/
 /dist-video/
 /.local/
+
+/dist-whole/
+/build-whole/

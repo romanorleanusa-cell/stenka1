@@ -15,7 +15,7 @@ def test_import_saves_result_or_recoverable_partial(tmp_path,monkeypatch,fail):
     output=tmp_path/'result.txt'
     rows=[{'speaker_id':'Говорящий 1','start_ms':100,'end_ms':1100,'text':'Текст из видео.'}]
     class Engine:
-        def process(self,path,language,progress,cancel,on_chunk):
+        def process(self,path,language,progress,cancel,on_chunk,mode='whole'):
             on_chunk(rows,180,360)
             if fail:raise ValueError('decoder failed halfway')
             return rows
@@ -26,6 +26,11 @@ def test_import_saves_result_or_recoverable_partial(tmp_path,monkeypatch,fail):
     application.events=queue.Queue()
     application.engine=Engine()
     application.lang=SimpleNamespace(get=lambda:'Русский')
+    application.processing_mode=SimpleNamespace(get=lambda:'Целиком · общие голоса')
+    application.names={};application.names_lock=threading.Lock()
+    application.busy=False;application.session_path=None;application.name_save_job=None
+    application.output_target=None;application.processing_complete=True
+    application.render=lambda *a,**kw:None
     application.set_busy=lambda value:None
     application.process(source,output)
     for _ in range(5):

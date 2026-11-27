@@ -81,7 +81,7 @@ def test_long_media_offsets_and_speaker_scope(monkeypatch):
     e._process_chunk=lambda *args:[{'speaker_id':'Говорящий 1','start_ms':10,'end_ms':200,'text':'текст'}]
     checkpoints=[]
     rows=e.process('not-used','Русский',lambda m:None,threading.Event(),
-                   on_chunk=lambda rows,seconds,total:checkpoints.append((len(rows),seconds)))
+                   on_chunk=lambda rows,seconds,total:checkpoints.append((len(rows),seconds)),mode='parts')
     assert [r['start_ms'] for r in rows]==[10,180010,360010]
     assert len({r['speaker_id'] for r in rows})==3
     assert checkpoints==[(1,1),(2,181),(3,361)]
