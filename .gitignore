@@ -12,3 +12,12 @@ __pycache__/
 
 /dist-sources/
 /build-sources/
+/vendor/
+*.mov
+*.avi
+*.mp4
+*.mkv
+*.webm
+/build-video/
+/dist-video/
+/.local/

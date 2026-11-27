@@ -4,6 +4,7 @@ import os
 import queue
 import sys
 import threading
+import tempfile
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
@@ -12,6 +13,7 @@ import soundfile as sf
 import sounddevice as sd
 from .engine import Engine, Cancelled
 from .recording import Recorder, list_devices
+from .media import excerpt
 from .transcript import export, stamp
 
 BASE=Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parents[1]
@@ -30,6 +32,7 @@ class App:
         self.rows=[]; self.names={}; self.busy=False; self.recording=None; self.audio=None
         self.record_file=None
         self.device_options={}
+        self.play_cancel=threading.Event()
         self.session_path=None
         style=ttk.Style()
         style.theme_use('clam')
@@ -39,7 +42,7 @@ class App:
         ttk.Label(frame,text='Нейростенографист',font=('Segoe UI',24,'bold')).pack(anchor='w')
         ttk.Label(frame,text='Звук и текст остаются на этом компьютере. Интернет для работы не нужен.').pack(anchor='w',pady=(4,16))
         bar=ttk.Frame(frame); bar.pack(fill='x')
-        self.open_btn=ttk.Button(bar,text='Открыть аудио',command=self.open_audio); self.open_btn.pack(side='left')
+        self.open_btn=ttk.Button(bar,text='Открыть аудио / видео',command=self.open_audio); self.open_btn.pack(side='left')
         self.rec_btn=ttk.Button(bar,text='● Записать',command=self.toggle_record); self.rec_btn.pack(side='left',padx=8)
         self.lang=tk.StringVar(value='Русский')
         self.lang_box=ttk.Combobox(bar,textvariable=self.lang,values=['Русский','Английский'],state='readonly',width=14)
@@ -59,7 +62,7 @@ class App:
         self.refresh_btn=ttk.Button(sources,text='Обновить',command=self.refresh_sources)
         self.refresh_btn.grid(row=0,column=2,rowspan=2,padx=(10,0))
         self.refresh_sources()
-        self.status=tk.StringVar(value='Открой аудиофайл или выбери источники и начни запись.')
+        self.status=tk.StringVar(value='Открой аудио или видео (MOV, AVI, MP4) либо начни запись.')
         ttk.Label(frame,textvariable=self.status,wraplength=980).pack(anchor='w',pady=12)
         self.progress=ttk.Progressbar(frame,mode='indeterminate');self.progress.pack(fill='x')
         search=ttk.Frame(frame);search.pack(fill='x',pady=10)
@@ -82,7 +85,7 @@ class App:
         for ext in ('TXT','SRT','JSON'):
             ttk.Button(bottom,text=f'Сохранить {ext}',command=lambda e=ext:self.save(e)).pack(side='left',padx=(0,8))
         ttk.Button(bottom,text='Отменить обработку',command=self.cancel_work).pack(side='right')
-        ttk.Label(frame,text='Двойной щелчок — исправить текст. Одновременная речь может остаться с меткой unknown.').pack(anchor='w',pady=(8,0))
+        ttk.Label(frame,text='Большие файлы читаются частями. Номера говорящих относятся к своей части записи.').pack(anchor='w',pady=(8,0))
         root.protocol('WM_DELETE_WINDOW',self.close)
         root.after(100,self.poll)
     def set_busy(self,value):
@@ -94,27 +97,74 @@ class App:
         else:self.progress.stop()
     def open_audio(self):
         if self.busy or self.recording:return
-        p=filedialog.askopenfilename(filetypes=[('Аудио','*.wav *.flac *.ogg *.mp3'),('Все файлы','*.*')])
-        if p:self.process(p)
-    def process(self,p):
+        p=filedialog.askopenfilename(filetypes=[('Аудио и видео','*.mov *.avi *.mp4 *.mkv *.webm *.wav *.flac *.ogg *.mp3 *.m4a *.aac'),('Видео','*.mov *.avi *.mp4 *.mkv *.webm'),('Аудио','*.wav *.flac *.ogg *.mp3 *.m4a *.aac'),('Все файлы','*.*')])
+        if not p:return
+        output=filedialog.asksaveasfilename(title='Куда сохранить готовую расшифровку?',
+                initialdir=Path(p).parent,initialfile=Path(p).stem+'.txt',defaultextension='.txt',
+                filetypes=[('Текст TXT','*.txt'),('Субтитры SRT','*.srt'),('Стенограмма JSON','*.json')])
+        if not output:return
+        try:
+            if Path(output).suffix.lower() not in ('.txt','.srt','.json'):
+                raise ValueError('Выбери формат TXT, SRT или JSON.')
+            if Path(output).resolve()==Path(p).resolve():
+                raise ValueError('Файл результата должен отличаться от исходного файла.')
+            with tempfile.TemporaryFile(dir=Path(output).parent):pass
+        except Exception as exc:
+            messagebox.showerror('Не удалось выбрать файл результата',str(exc));return
+        self.process(p,output)
+    def process(self,p,output=None):
+        self.play_cancel.set();sd.stop()
         self.pending_audio=str(p);self.cancel.clear();self.set_busy(True)
+        key=datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+        self.pending_session_path=DATA/(key+'.json')
+        partial_json=DATA/(key+'.partial.json')
+        target=Path(output) if output else None
+        partial_output=target.with_name(target.stem+'.partial-'+key+target.suffix) if target else None
         language=self.lang.get()
+        def checkpoint(rows,seconds,total):
+            export(rows,partial_json,metadata={'audio':str(p),'processing_complete':False,'processed_seconds':seconds})
+            if partial_output:export(rows,partial_output)
+            self.events.put(('partial',(list(rows),partial_json)))
         def work():
-            try:self.events.put(('done',self.engine.process(p,language,lambda m:self.events.put(('status',m)),self.cancel)))
-            except Cancelled:self.events.put(('cancelled',None))
-            except Exception as e:self.events.put(('error',str(e)))
+            try:
+                rows=self.engine.process(p,language,lambda m:self.events.put(('status',m)),self.cancel,on_chunk=checkpoint)
+                if self.cancel.is_set():raise Cancelled()
+                export(rows,self.pending_session_path,metadata={'audio':str(p),'processing_complete':True})
+                if target:export(rows,target,metadata={'audio':str(p),'processing_complete':True})
+                for temporary in (partial_json,partial_output):
+                    if temporary:
+                        try:temporary.unlink(missing_ok=True)
+                        except OSError:pass
+                self.events.put(('done',(rows,str(target) if target else None)))
+            except Cancelled:
+                saved=partial_output if partial_output and partial_output.exists() else partial_json
+                self.events.put(('cancelled',str(saved) if partial_json.exists() else None))
+            except Exception as e:
+                detail=str(e)
+                saved=partial_output if partial_output and partial_output.exists() else partial_json
+                if partial_json.exists():detail+='\nПромежуточная расшифровка: '+str(saved)
+                self.events.put(('error',detail))
         threading.Thread(target=work,daemon=True).start()
     def poll(self):
         try:
             while True:
                 kind,value=self.events.get_nowait()
                 if kind=='status':self.status.set(value)
+                elif kind=='partial':
+                    self.rows,self.session_path=value;self.names={};self.audio=self.pending_audio;self.render()
                 elif kind=='done':
-                    self.audio=self.pending_audio;self.rows=value;self.names={};self.session_path=DATA/(datetime.now().strftime('%Y%m%d-%H%M%S')+'.json')
-                    self.autosave();self.render();self.set_busy(False)
-                elif kind=='cancelled':self.status.set('Обработка отменена.');self.set_busy(False)
+                    rows,output=value
+                    self.audio=self.pending_audio;self.rows=rows;self.names={};self.session_path=self.pending_session_path
+                    self.render();self.set_busy(False)
+                    self.status.set(('Готово. Сохранено: '+output) if output else ('Готово. Стенограмма сохранена: '+str(self.session_path)))
+                elif kind=='cancelled':
+                    self.status.set('Обработка отменена.'+(' Промежуточный результат: '+value if value else ''));self.set_busy(False)
                 elif kind=='error':
                     self.status.set('Ошибка.');self.set_busy(False);messagebox.showerror('Не удалось обработать',value)
+                elif kind=='play_audio':
+                    cancel,audio=value
+                    if cancel is self.play_cancel and not cancel.is_set():sd.play(audio,16000)
+                elif kind=='play_error':messagebox.showerror('Воспроизведение',value)
         except queue.Empty:pass
         if self.recording and self.recording.error:
             error=self.recording.error
@@ -163,6 +213,7 @@ class App:
             elif not discard:self.process(self.record_file)
             return
         try:
+            self.play_cancel.set();sd.stop()
             devices={kind:self.device_options[kind].get(box.get()) for kind,box in self.source_boxes.items()}
             enabled={kind:var.get() for kind,var in self.source_vars.items()}
             if self.device_error:raise ValueError(self.device_error)
@@ -191,11 +242,13 @@ class App:
         s=self.tree.selection()
         return self.rows[int(s[0])] if s else None
     def rename(self):
+        if self.busy:return
         r=self.selected()
         if not r:return
         name=simpledialog.askstring('Имя говорящего','Как подписать этот голос?',initialvalue=self.names.get(r['speaker_id'],r['speaker_id']))
         if name:self.names[r['speaker_id']]=name;self.autosave();self.render()
     def edit(self):
+        if self.busy:return
         r=self.selected()
         if not r:return
         text=simpledialog.askstring('Исправить текст','Текст реплики:',initialvalue=r['text'])
@@ -224,18 +277,22 @@ class App:
     def play(self):
         r=self.selected()
         if not r or not self.audio or self.busy or self.recording:return
-        try:
-            with sf.SoundFile(self.audio) as f:
-                f.seek(min(round(r['start_ms']*f.samplerate/1000),len(f)))
-                audio=f.read(round((r['end_ms']-r['start_ms'])*f.samplerate/1000),dtype='float32')
-                sd.play(audio,f.samplerate)
-        except Exception as e:messagebox.showerror('Воспроизведение',str(e))
+        self.play_cancel.set();sd.stop();self.play_cancel=threading.Event()
+        cancel=self.play_cancel;path=self.audio
+        def work():
+            try:
+                audio=excerpt(path,r['start_ms']/1000,(r['end_ms']-r['start_ms'])/1000,cancel)
+                if not cancel.is_set():self.events.put(('play_audio',(cancel,audio)))
+            except Cancelled:pass
+            except Exception as exc:
+                if not cancel.is_set():self.events.put(('play_error',str(exc)))
+        threading.Thread(target=work,daemon=True).start()
     def cancel_work(self):
         self.cancel.set()
         if self.busy:self.status.set('Отмена после текущего этапа…')
     def close(self):
         if self.recording:self.toggle_record(discard=True)
-        self.cancel.set();sd.stop();self.root.destroy()
+        self.cancel.set();self.play_cancel.set();sd.stop();self.root.destroy()
 
 def main():
     root=tk.Tk()

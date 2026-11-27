@@ -1,5 +1,6 @@
 """Offline transcript utilities. No network access."""
 import json
+import tempfile
 from pathlib import Path
 
 def stamp(ms, srt=False):
@@ -9,19 +10,28 @@ def stamp(ms, srt=False):
     hours, minutes = divmod(minutes, 60)
     return f"{hours:02}:{minutes:02}:{seconds:02}{',' if srt else '.'}{millis:03}"
 
-def export(rows, path, names=None):
+def export(rows, path, names=None, metadata=None):
     names = names or {}
     path = Path(path)
     def speaker(r):
         sid = r['speaker_id']
         return names.get(sid, sid)
     if path.suffix.lower() == '.json':
-        content = json.dumps({'transcript': rows, 'speaker_names': names}, ensure_ascii=False, indent=2)
+        content = json.dumps({**(metadata or {}), 'transcript': rows, 'speaker_names': names}, ensure_ascii=False, indent=2)
     elif path.suffix.lower() == '.srt':
         content = '\n\n'.join(f"{i}\n{stamp(r['start_ms'], True)} --> {stamp(r['end_ms'], True)}\n{speaker(r)}: {r['text']}" for i, r in enumerate(rows, 1))
     else:
         content = '\n'.join(f"[{stamp(r['start_ms'])} — {stamp(r['end_ms'])}] {speaker(r)}: {r['text']}" for r in rows)
-    path.write_text(content + '\n', encoding='utf-8')
+    # A failed disk write must preserve the preceding checkpoint/export.
+    temporary=None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=path.parent,
+                                         prefix='.'+path.name+'.',suffix='.tmp',delete=False) as f:
+            temporary=Path(f.name)
+            f.write(content+'\n')
+        temporary.replace(path)
+    finally:
+        if temporary is not None:temporary.unlink(missing_ok=True)
 
 def assign_words(text, tokens, times, duration, offset, probs):
     """Map timed model tokens to speakers. Overlaps remain unknown."""
