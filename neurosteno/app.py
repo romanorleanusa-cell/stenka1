@@ -11,6 +11,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 import soundfile as sf
 import sounddevice as sd
 from .engine import Engine, Cancelled
+from .recording import Recorder, list_devices
 from .transcript import export, stamp
 
 BASE=Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parents[1]
@@ -27,7 +28,8 @@ class App:
         self.cancel=threading.Event()
         self.engine=Engine(BASE/'models')
         self.rows=[]; self.names={}; self.busy=False; self.recording=None; self.audio=None
-        self.record_file=None; self.audio_queue=None; self.record_writer=None; self.record_error=None
+        self.record_file=None
+        self.device_options={}
         self.session_path=None
         style=ttk.Style()
         style.theme_use('clam')
@@ -43,7 +45,21 @@ class App:
         self.lang_box=ttk.Combobox(bar,textvariable=self.lang,values=['Русский','Английский'],state='readonly',width=14)
         self.lang_box.pack(side='left')
         ttk.Button(bar,text='Открыть стенограмму',command=self.open_transcript).pack(side='right')
-        self.status=tk.StringVar(value='Открой аудиофайл или начни запись.')
+        sources=ttk.LabelFrame(frame,text='Источники записи',padding=8)
+        sources.pack(fill='x',pady=(12,0))
+        self.source_vars={kind:tk.BooleanVar(value=(kind=='mic')) for kind in ('mic','system')}
+        self.source_boxes={}
+        for row,(kind,label) in enumerate((('mic','Микрофон'),('system','Звук компьютера'))):
+            ttk.Checkbutton(sources,text=label,variable=self.source_vars[kind],
+                            command=lambda k=kind:self.source_changed(k)).grid(row=row,column=0,sticky='w',padx=(0,12))
+            box=ttk.Combobox(sources,state='readonly',width=65)
+            box.grid(row=row,column=1,sticky='ew',pady=3)
+            self.source_boxes[kind]=box
+        sources.columnconfigure(1,weight=1)
+        self.refresh_btn=ttk.Button(sources,text='Обновить',command=self.refresh_sources)
+        self.refresh_btn.grid(row=0,column=2,rowspan=2,padx=(10,0))
+        self.refresh_sources()
+        self.status=tk.StringVar(value='Открой аудиофайл или выбери источники и начни запись.')
         ttk.Label(frame,textvariable=self.status,wraplength=980).pack(anchor='w',pady=12)
         self.progress=ttk.Progressbar(frame,mode='indeterminate');self.progress.pack(fill='x')
         search=ttk.Frame(frame);search.pack(fill='x',pady=10)
@@ -100,43 +116,64 @@ class App:
                 elif kind=='error':
                     self.status.set('Ошибка.');self.set_busy(False);messagebox.showerror('Не удалось обработать',value)
         except queue.Empty:pass
-        if self.recording and self.record_error:
-            messagebox.showerror('Ошибка записи',self.record_error);self.toggle_record(discard=True)
+        if self.recording and self.recording.error:
+            error=self.recording.error
+            self.toggle_record(discard=True)
+            messagebox.showerror('Ошибка записи',error)
         self.root.after(100,self.poll)
+    def refresh_sources(self):
+        if self.recording:return
+        try:
+            devices=list_devices()
+            self.device_error=None
+        except Exception as exc:
+            devices=[];self.device_error=str(exc)
+        for kind,box in self.source_boxes.items():
+            previous=box.get()
+            options={f'{d.name} [{d.index}]':d for d in devices if d.kind==kind}
+            self.device_options[kind]=options
+            box.configure(values=list(options))
+            default=next((name for name,d in options.items() if d.default),next(iter(options),''))
+            box.set(previous if previous in options else default)
+    def source_changed(self,kind):
+        if self.recording:
+            try:self.recording.set_enabled(kind,self.source_vars[kind].get())
+            except Exception as exc:
+                self.source_vars[kind].set(False)
+                messagebox.showerror('Источник недоступен',str(exc))
+            self.record_status()
+    def record_status(self):
+        active=[label for kind,label in (('mic','микрофон'),('system','звук компьютера')) if self.source_vars[kind].get()]
+        self.status.set('Идёт запись: '+(' + '.join(active) if active else 'оба источника выключены, записывается тишина')+'. Нажми «Стоп и расшифровать».')
+    def recording_controls(self,active):
+        for box in self.source_boxes.values():box.configure(state='disabled' if active else 'readonly')
+        self.refresh_btn.configure(state='disabled' if active else 'normal')
+        self.lang_box.configure(state='disabled' if active else 'readonly')
+        self.open_btn.configure(state='disabled' if active else 'normal')
+        self.rec_btn.configure(text='■ Стоп и расшифровать' if active else '● Записать')
     def toggle_record(self,discard=False):
         if self.busy:return
         if self.recording:
-            stream=self.recording;self.recording=None
-            stream.stop();stream.close()
-            self.audio_queue.put(None);self.record_writer.join()
-            self.rec_btn.configure(text='● Записать')
-            self.open_btn.configure(state='normal')
-            if not discard and not self.record_error:self.process(self.record_file)
+            recorder=self.recording;self.recording=None
+            recorder.stop()
+            self.recording_controls(False)
+            if recorder.error:
+                self.status.set('Запись остановлена с ошибкой. Файл сохранён: '+str(self.record_file))
+                if not discard:messagebox.showerror('Ошибка записи',recorder.error)
+            elif not discard:self.process(self.record_file)
             return
-        p=DATA/(datetime.now().strftime('recording-%Y%m%d-%H%M%S')+'.wav')
-        self.audio_queue=queue.Queue(maxsize=512);self.record_error=None
-        def writer():
-            try:
-                with sf.SoundFile(p,'w',samplerate=16000,channels=1,subtype='PCM_16') as f:
-                    while True:
-                        chunk=self.audio_queue.get()
-                        if chunk is None:break
-                        f.write(chunk)
-            except Exception as e:self.record_error=str(e)
-        def callback(indata,frames,timing,status):
-            if status:self.record_error='Потеря аудиоданных: '+str(status)
-            try:self.audio_queue.put_nowait(indata.copy())
-            except queue.Full:self.record_error='Диск не успевает сохранять запись.'
         try:
-            stream=sd.InputStream(samplerate=16000,channels=1,dtype='float32',callback=callback)
-            self.record_file=p;self.record_writer=threading.Thread(target=writer,daemon=True);self.record_writer.start()
-            self.recording=stream;stream.start()
-            self.rec_btn.configure(text='■ Стоп и расшифровать');self.open_btn.configure(state='disabled')
-            self.status.set('Идёт запись микрофона. Нажми «Стоп и расшифровать».')
-        except Exception as e:
-            self.recording=None
-            if self.record_writer and self.record_writer.is_alive():self.audio_queue.put(None)
-            messagebox.showerror('Микрофон недоступен',str(e))
+            devices={kind:self.device_options[kind].get(box.get()) for kind,box in self.source_boxes.items()}
+            enabled={kind:var.get() for kind,var in self.source_vars.items()}
+            if self.device_error:raise ValueError(self.device_error)
+            p=DATA/(datetime.now().strftime('recording-%Y%m%d-%H%M%S-%f')+'.wav')
+            recorder=Recorder(p,devices)
+            recorder.start(enabled)
+            self.record_file=p;self.recording=recorder
+            self.recording_controls(True)
+            self.record_status()
+        except Exception as exc:
+            messagebox.showerror('Не удалось начать запись',str(exc))
     def render(self):
         self.tree.delete(*self.tree.get_children())
         q=self.query.get().casefold()

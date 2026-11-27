@@ -10,7 +10,8 @@
 
 ## Что умеет Windows
 
-- Запись микрофона, импорт WAV/FLAC/OGG/MP3, русский и английский языки на выбор.
+- Выбор микрофона и устройства системного звука (колонки/наушники). Запись каждого источника отдельно или обоих вместе; независимые переключатели работают и во время записи. Кнопка «Обновить» перечитывает устройства до начала записи.
+- Импорт WAV/FLAC/OGG/MP3, русский и английский языки на выбор.
 - GigaAM v3 e2e RNN-T INT8: русский с пунктуацией; Whisper Tiny INT8: английский.
 - Nemotron 3 Diarization INT8: говорящие и временные метки, консервативная метка `unknown` при неоднозначности.
 - Поиск, исправление текста двойным щелчком, имена говорящих, прослушивание реплики.
@@ -35,7 +36,7 @@ python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements-lock.txt
 .venv\Scripts\python tools\prepare_models.py
 .venv\Scripts\python -m pytest tests -q
-.venv\Scripts\python -m PyInstaller --noconfirm --windowed --onedir --name Neurostenographer --collect-all sherpa_onnx --collect-all onnxruntime --collect-all sounddevice --collect-all soundfile run.py
+.venv\Scripts\python -m PyInstaller --noconfirm --windowed --onedir --name Neurostenographer --collect-all sherpa_onnx --collect-all onnxruntime --collect-all sounddevice --collect-all soundfile --collect-all pyaudiowpatch run.py
 Copy-Item models dist\Neurostenographer\models -Recurse
 Copy-Item licenses dist\Neurostenographer\licenses -Recurse
 ```

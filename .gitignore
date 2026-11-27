@@ -9,3 +9,6 @@ __pycache__/
 *.apk
 *.zip
 .venv/
+
+/dist-sources/
+/build-sources/
